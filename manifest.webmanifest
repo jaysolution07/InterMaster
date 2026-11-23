@@ -1,7 +1,7 @@
 {
   "name": "InterMaster",
   "short_name": "InterMaster",
-  "start_url": "./",
+  "start_url": "./InterMaster.html",
   "scope": "./",
   "display": "standalone",
   "background_color": "#0d0f14",
