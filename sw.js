@@ -1,5 +1,5 @@
-const CACHE_NAME = 'intermaster-v4';
-const APP_PAGE = './1InterMaster.html';
+const CACHE_NAME = 'intermaster-v5';
+const APP_PAGE = './InterMaster.html';
 
 const APP_SHELL = [
   APP_PAGE,
