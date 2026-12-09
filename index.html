@@ -898,6 +898,20 @@ async function refreshPageStore(page = currentPage) {
 function tableCell(label, content) {
   return `<td data-label="${label}">${content}</td>`;
 }
+function escHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+function jsString(value) {
+  return encodeURIComponent(String(value ?? ''));
+}
+function dec(value) {
+  const text = String(value ?? '');
+  try { return decodeURIComponent(text); } catch (error) { return text; }
+}
 function statusBadge(task) {
   if (task._optimistic) {
     return `<span class="badge badge-saving"><span class="status-pill"><span class="sync-dot"></span>Sync...</span></span>`;
@@ -1041,22 +1055,10 @@ function registerPwaHelpers() {
   maybeShowInstallBanner();
   if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').then(reg => {
-
-    // 🔥 détecte une nouvelle version du SW
-    reg.onupdatefound = () => {
-      const newWorker = reg.installing;
-
-      newWorker.onstatechange = () => {
-        if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-
-          console.log('Nouvelle version détectée');
-
-          // 👉 recharge automatique de l'app
-          window.location.reload();
-        }
-      };
-    };
-
+    reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) reg.update().catch(() => {});
+    });
   }).catch(() => {});
 }
 }
@@ -1401,6 +1403,46 @@ function callClientJSONP(action, params = {}) {
   });
 }
 
+async function callClientPostReadable(action, params = {}) {
+  const payload = { action, ...params };
+  let reachedServer = false;
+  let serverMessage = '';
+  try {
+    const res = await fetch(clientGAS, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
+    });
+    reachedServer = true;
+    const data = await res.json();
+    if (!data || data.success === false) {
+      serverMessage = (data && data.message) || 'Erreur backend';
+      throw new Error(serverMessage);
+    }
+    return data;
+  } catch (error) {
+    if (serverMessage) throw error;
+    if (!params.id) throw error;
+    const found = await waitForCreatedTask(params.id, params.agentEmail);
+    if (found) return { success: true, id: params.id };
+    if (!reachedServer) {
+      await callClientPostOpaque(action, params);
+      const foundAfter = await waitForCreatedTask(params.id, params.agentEmail);
+      if (foundAfter) return { success: true, id: params.id };
+    }
+    throw new Error('La demande avec photo n’a pas été enregistrée.');
+  }
+}
+async function waitForCreatedTask(id, email) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 700 + attempt * 800));
+    try {
+      const res = await callClientJSONP('getMyTasks', { email });
+      if ((res.tasks || []).some(task => task.id === id)) return true;
+    } catch (error) {}
+  }
+  return false;
+}
 async function callClientPostOpaque(action, params = {}) {
   const formData = new URLSearchParams();
   formData.append('action', action);
@@ -1421,7 +1463,7 @@ async function callClientPostOpaque(action, params = {}) {
 async function callClient(action, params = {}) {
   const hasPhotoPayload = action === 'createTask' && params.photoData;
   const res = hasPhotoPayload
-    ? await callClientPostOpaque(action, params)
+    ? await callClientPostReadable(action, params)
     : await callClientJSONP(action, params);
 
   if (res && res.success === false) {
@@ -1524,7 +1566,7 @@ function drawCalendar() {
         <div class="cal-dot-row">${dayTasks.length ? `<span class="cal-count">${dayTasks.length}</span>` : ''}</div>
       </div>` : '';
     const evHtml = dayTasks.slice(0,3).map(t =>
-      `<div class="cal-event ${t.statut.toLowerCase()}" onclick="showTaskDetail('${t.id}')" title="${t.titre}">${t.titre}</div>`
+      `<div class="cal-event ${t.statut.toLowerCase()}" onclick="showTaskDetail('${t.id}')" title="${escHtml(t.titre)}">${escHtml(t.titre)}</div>`
     ).join('');
     const more = dayTasks.length>3 ? `<div class="cal-more" style="font-size:.65rem;color:var(--muted)">+${dayTasks.length-3}</div>` : '';
     const selected = selectedCalendarDate===dateStr ? ' selected' : '';
@@ -1560,7 +1602,7 @@ function drawCalendarDayPanel(dateStr) {
     ${tasks.length ? tasks.map(t => `
       <div class="cal-mobile-event${t._optimistic ? ' optimistic-item' : ''}" onclick="showTaskDetail('${t.id}')">
         <div class="cal-mobile-event-head">
-          <div class="cal-mobile-event-title">${t.titre}</div>
+          <div class="cal-mobile-event-title">${escHtml(t.titre)}</div>
           ${statusBadge(t)}
         </div>
         <div class="cal-mobile-event-meta">
@@ -1585,11 +1627,11 @@ function drawCalendarMobileAgenda(year, month) {
     ? monthTasks.map(t => `
       <div class="cal-mobile-event${t._optimistic ? ' optimistic-item' : ''}" onclick="showTaskDetail('${t.id}')">
         <div class="cal-mobile-event-head">
-          <div class="cal-mobile-event-title">${t.titre}</div>
+          <div class="cal-mobile-event-title">${escHtml(t.titre)}</div>
           ${statusBadge(t)}
         </div>
         <div class="cal-mobile-event-meta">
-          <span>${t.date}</span>
+          <span>${escHtml(t.date)}</span>
           <span>${t.site || '-'}</span>
           <span>${t.categorie || '-'}</span>
         </div>
@@ -1658,11 +1700,11 @@ function showTaskDetail(id) {
   if (role==='directeur' || role==='superadmin') {
     actions += `<div style="margin-top:16px"><button class="btn-action secondary" onclick="openManageTaskModal('${id}')">Modifier l intervention</button></div>`;
   }
-  if (role==='directeur' && task.statut==='pending') {
+  if (role==='directeur' && (task.statut==='pending' || task.statut==='waiting')) {
     actions += `
-      <div style="display:flex;gap:8px;margin-top:16px">
+      <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
         <button class="btn-action success" onclick="acceptTask('${id}')">✓ Accepter</button>
-        <button class="btn-action secondary" onclick="waitTask('${id}')">⏸ Attente</button>
+        ${task.statut==='pending' ? `<button class="btn-action secondary" onclick="waitTask('${id}')">⏸ Attente</button>` : ''}
         <button class="btn-action danger" onclick="openRefuseModal('${id}')">✕ Refuser</button>
       </div>`;
   }
@@ -1673,18 +1715,18 @@ function showTaskDetail(id) {
     actions = `<div style="margin-top:16px"><button class="btn-action secondary" onclick="markUndone('${id}')">↩ Annuler effectué</button></div>`;
   }
   openModal(`
-    <div class="modal-title">${task.titre}</div>
+    <div class="modal-title">${escHtml(task.titre)}</div>
     <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
-      <span class="badge badge-${task.statut==='pending'?'pending':task.statut==='accepted'?'accepted':task.statut==='done'?'done':'refused'}">${task.statut}</span>
-      <span class="badge" style="background:var(--surface2);color:var(--muted)">${task.categorie}</span>
-      <span class="badge" style="background:var(--surface2);color:var(--muted)">${task.site}</span>
+      <span class="badge badge-${task.statut==='pending'||task.statut==='waiting'?'pending':task.statut==='accepted'?'accepted':task.statut==='done'?'done':'refused'}">${escHtml(task.statut)}</span>
+      <span class="badge" style="background:var(--surface2);color:var(--muted)">${escHtml(task.categorie)}</span>
+      <span class="badge" style="background:var(--surface2);color:var(--muted)">${escHtml(task.site)}</span>
     </div>
-    <div style="font-size:.88rem;color:var(--muted);line-height:1.6;margin-bottom:12px">${task.description}</div>
+    <div style="font-size:.88rem;color:var(--muted);line-height:1.6;margin-bottom:12px">${escHtml(task.description)}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:.82rem">
-      <div><span style="color:var(--muted)">Date souhaitée :</span> ${task.date}</div>
-      <div><span style="color:var(--muted)">Demandé par :</span> ${task.agentNom}</div>
-      ${task.operateurNom?`<div><span style="color:var(--muted)">Réalisé par :</span> ${task.operateurNom}</div>`:''}
-      ${task.refusRaison?`<div style="grid-column:1/-1;color:var(--red)">Motif de refus : ${task.refusRaison}</div>`:''}
+      <div><span style="color:var(--muted)">Date souhaitée :</span> ${escHtml(task.date)}</div>
+      <div><span style="color:var(--muted)">Demandé par :</span> ${escHtml(task.agentNom)}</div>
+      ${task.operateurNom?`<div><span style="color:var(--muted)">Réalisé par :</span> ${escHtml(task.operateurNom)}</div>`:''}
+      ${task.refusRaison?`<div style="grid-column:1/-1;color:var(--red)">Motif de refus : ${escHtml(task.refusRaison)}</div>`:''}
     </div>
     ${photoHtml(task.photoUrl)}
     ${actions}
@@ -1818,8 +1860,8 @@ async function renderUsers() {
 function userFormHtml(u={}) {
   return `
     <div class="form-grid">
-      <div class="form-group"><label>Nom</label><input id="uNom" value="${u.nom||''}"></div>
-      <div class="form-group"><label>Email</label><input id="uEmail" type="email" value="${u.email||''}" ${u.email?'readonly':''}></div>
+      <div class="form-group"><label>Nom</label><input id="uNom" value="${escHtml(u.nom||'')}"></div>
+      <div class="form-group"><label>Email</label><input id="uEmail" type="email" value="${escHtml(u.email||'')}" ${u.email?'readonly':''}></div>
       <div class="form-group"><label>Mot de passe</label><input id="uMdp" type="password" placeholder="${u.email?'Laisser vide pour ne pas changer':''}"></div>
       <div class="form-group"><label>Rôle</label>
         <select id="uRole">
@@ -1828,11 +1870,11 @@ function userFormHtml(u={}) {
 `).join('')}
         </select>
       </div>
-      <div class="form-group full"><label>Entreprise</label><input id="uEntreprise" value="${u.entreprise||''}"></div>
+      <div class="form-group full"><label>Entreprise</label><input id="uEntreprise" value="${escHtml(u.entreprise||'')}"></div>
     </div>
     <div class="form-actions">
       <button class="btn-action secondary" onclick="closeModal()">Annuler</button>
-      <button class="btn-action primary" onclick="saveUser(${u.email?`'${u.email}'`:'null'})">Enregistrer</button>
+      <button class="btn-action primary" onclick="saveUser(${u.email?`'${jsString(u.email)}'`:'null'})">Enregistrer</button>
     </div>`;
 }
 
@@ -1905,15 +1947,15 @@ async function renderCategories() {
 
 function catFormHtml(nom='',desc='') {
   return `
-    <div class="form-group"><label>Nom de la catégorie</label><input id="catNom" value="${nom}" ${nom?'readonly':''}></div>
-    <div class="form-group" style="margin-top:12px"><label>Description</label><input id="catDesc" value="${desc}"></div>
+    <div class="form-group"><label>Nom de la catégorie</label><input id="catNom" value="${escHtml(nom)}" ${nom?'readonly':''}></div>
+    <div class="form-group" style="margin-top:12px"><label>Description</label><input id="catDesc" value="${escHtml(desc)}"></div>
     <div class="form-actions">
       <button class="btn-action secondary" onclick="closeModal()">Annuler</button>
-      <button class="btn-action primary" onclick="saveCat('${nom}')">Enregistrer</button>
+      <button class="btn-action primary" onclick="saveCat('${jsString(nom)}')">Enregistrer</button>
     </div>`;
 }
 function openAddCatModal() { openModal('<div class="modal-title">Nouvelle catégorie</div>'+catFormHtml()); }
-function openEditCatModal(nom,desc) { openModal('<div class="modal-title">Modifier catégorie</div>'+catFormHtml(nom,desc)); }
+function openEditCatModal(nom,desc) { openModal('<div class="modal-title">Modifier catégorie</div>'+catFormHtml(dec(nom),dec(desc))); }
 async function saveCat(existing) {
   const res = await callClient('saveCategory', {nom:document.getElementById('catNom').value, description:document.getElementById('catDesc').value, existing});
   closeModal(); showToast(res.message||'Sauvegardé','success'); renderCategories();
@@ -1959,15 +2001,15 @@ async function renderSites() {
 }
 function siteFormHtml(nom='',adresse='') {
   return `
-    <div class="form-group"><label>Nom du site</label><input id="siteNom" value="${nom}" ${nom?'readonly':''}></div>
-    <div class="form-group" style="margin-top:12px"><label>Adresse</label><input id="siteAdresse" value="${adresse}"></div>
+    <div class="form-group"><label>Nom du site</label><input id="siteNom" value="${escHtml(nom)}" ${nom?'readonly':''}></div>
+    <div class="form-group" style="margin-top:12px"><label>Adresse</label><input id="siteAdresse" value="${escHtml(adresse)}"></div>
     <div class="form-actions">
       <button class="btn-action secondary" onclick="closeModal()">Annuler</button>
-      <button class="btn-action primary" onclick="saveSite('${nom}')">Enregistrer</button>
+      <button class="btn-action primary" onclick="saveSite('${jsString(nom)}')">Enregistrer</button>
     </div>`;
 }
 function openAddSiteModal() { openModal('<div class="modal-title">Nouveau site</div>'+siteFormHtml()); }
-function openEditSiteModal(nom,adresse) { openModal('<div class="modal-title">Modifier site</div>'+siteFormHtml(nom,adresse)); }
+function openEditSiteModal(nom,adresse) { openModal('<div class="modal-title">Modifier site</div>'+siteFormHtml(dec(nom),dec(adresse))); }
 async function saveSite(existing) {
   await callClient('saveSite', {nom:document.getElementById('siteNom').value, adresse:document.getElementById('siteAdresse').value, existing});
   closeModal(); showToast('Sauvegardé','success'); renderSites();
@@ -2030,13 +2072,13 @@ async function renderRequests() {
         <div class="request-card fade-in">
           <div class="request-meta">
             <span class="badge badge-pending">${t.statut==='waiting'?'En attente':'Nouveau'}</span>
-            <span class="badge" style="background:var(--surface);color:var(--muted)">${t.categorie}</span>
-            <span class="badge" style="background:var(--surface);color:var(--muted)">${t.site}</span>
-            <span style="font-size:.78rem;color:var(--muted);margin-left:auto">📅 ${t.date}</span>
+            <span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span>
+            <span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span>
+            <span style="font-size:.78rem;color:var(--muted);margin-left:auto">📅 ${escHtml(t.date)}</span>
           </div>
-          <div class="request-title">${t.titre}</div>
-          <div class="request-desc">${t.description}</div>
-        <div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${t.agentNom}</div>
+          <div class="request-title">${escHtml(t.titre)}</div>
+          <div class="request-desc">${escHtml(t.description)}</div>
+        <div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${escHtml(t.agentNom)}</div>
           ${t.photoUrl?`<div style="margin-top:8px"><a href="${t.photoUrl}" target="_blank" style="color:var(--accent);font-size:.82rem">📷 Voir la photo</a></div>`:''}
           <div class="request-actions" style="margin-top:14px">
             <button class="btn-action success" onclick="acceptTask('${t.id}')">✓ Accepter</button>
@@ -2064,10 +2106,10 @@ async function renderNewRequest() {
       <div class="form-grid">
         <div class="form-group full"><label>Titre de l'intervention</label><input id="rqTitre" placeholder="Ex: Fuite robinet salle 12…"></div>
         <div class="form-group"><label>Site / Bâtiment</label>
-          <select id="rqSite"><option value="">-- Choisir --</option>${sites.map(s=>`<option>${s.nom}</option>`).join('')}</select>
+          <select id="rqSite"><option value="">-- Choisir --</option>${sites.map(s=>`<option value="${escHtml(s.nom)}">${escHtml(s.nom)}</option>`).join('')}</select>
         </div>
         <div class="form-group"><label>Catégorie</label>
-          <select id="rqCat"><option value="">-- Choisir --</option>${cats.map(cat=>`<option>${cat.nom}</option>`).join('')}</select>
+          <select id="rqCat"><option value="">-- Choisir --</option>${cats.map(cat=>`<option value="${escHtml(cat.nom)}">${escHtml(cat.nom)}</option>`).join('')}</select>
         </div>
         <div class="form-group full"><label>Description détaillée</label><textarea id="rqDesc" placeholder="Décrivez le problème ou l'intervention nécessaire…"></textarea></div>
         <div class="form-group"><label>Date souhaitée</label><input id="rqDate" type="date" value="${new Date().toISOString().split('T')[0]}"></div>
@@ -2145,16 +2187,16 @@ async function renderMyRequests() {
         <div class="request-card fade-in">
           <div class="request-meta">
             <span class="badge badge-${t.statut==='pending'||t.statut==='waiting'?'pending':t.statut==='accepted'?'accepted':t.statut==='done'?'done':'refused'}">${t.statut}</span>
-            <span class="badge" style="background:var(--surface);color:var(--muted)">${t.categorie}</span>
-            <span class="badge" style="background:var(--surface);color:var(--muted)">${t.site}</span>
-            <span style="font-size:.78rem;color:var(--muted);margin-left:auto">📅 ${t.date}</span>
+            <span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span>
+            <span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span>
+            <span style="font-size:.78rem;color:var(--muted);margin-left:auto">📅 ${escHtml(t.date)}</span>
           </div>
 
-          <div class="request-title">${t.titre}</div>
-          <div class="request-desc">${t.description}</div>
+          <div class="request-title">${escHtml(t.titre)}</div>
+          <div class="request-desc">${escHtml(t.description)}</div>
 
-          ${t.refusRaison ? `<div style="margin-top:8px;font-size:.82rem;color:var(--red)">Motif de refus : ${t.refusRaison}</div>` : ''}
-          ${t.operateurNom ? `<div style="margin-top:8px;font-size:.82rem;color:var(--green)">✓ Réalisé par ${t.operateurNom}</div>` : ''}
+          ${t.refusRaison ? `<div style="margin-top:8px;font-size:.82rem;color:var(--red)">Motif de refus : ${escHtml(t.refusRaison)}</div>` : ''}
+          ${t.operateurNom ? `<div style="margin-top:8px;font-size:.82rem;color:var(--green)">✓ Réalisé par ${escHtml(t.operateurNom)}</div>` : ''}
 
           ${(t.statut === 'pending' || t.statut === 'waiting') ? `
             <div class="request-actions" style="margin-top:14px">
@@ -2185,12 +2227,12 @@ async function renderMyTasks() {
         <div class="request-card fade-in">
           <div class="request-meta">
             <span class="badge badge-${t.statut==='done'?'done':'accepted'}">${t.statut==='done'?'Effectuée':'À faire'}</span>
-            <span class="badge" style="background:var(--surface);color:var(--muted)">${t.categorie}</span>
-            <span class="badge" style="background:var(--surface);color:var(--muted)">${t.site}</span>
-            <span style="font-size:.78rem;color:var(--muted);margin-left:auto">📅 ${t.date}</span>
+            <span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span>
+            <span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span>
+            <span style="font-size:.78rem;color:var(--muted);margin-left:auto">📅 ${escHtml(t.date)}</span>
           </div>
-          <div class="request-title">${t.titre}</div>
-          <div class="request-desc">${t.description}</div>
+          <div class="request-title">${escHtml(t.titre)}</div>
+          <div class="request-desc">${escHtml(t.description)}</div>
           <div style="margin-top:14px">
             ${t.statut==='accepted'?`<button class="btn-action success" onclick="markDoneFromList('${t.id}')">✓ Marquer effectué</button>`:
               `<div style="font-size:.82rem;color:var(--green)">✓ Réalisé par vous</div>
@@ -2259,17 +2301,17 @@ function openEditRequestModal(id) {
     <div class="form-grid">
       <div class="form-group full">
         <label>Titre</label>
-        <input id="editTitre" value="${task.titre}">
+        <input id="editTitre" value="${escHtml(task.titre)}">
       </div>
 
       <div class="form-group full">
         <label>Description</label>
-        <textarea id="editDesc">${task.description}</textarea>
+        <textarea id="editDesc">${escHtml(task.description)}</textarea>
       </div>
 
       <div class="form-group">
         <label>Date</label>
-        <input id="editDate" type="date" value="${task.date}">
+        <input id="editDate" type="date" value="${escHtml(task.date)}">
       </div>
     </div>
 
@@ -2290,17 +2332,17 @@ function openManageTaskModal(id) {
     <div class="form-grid">
       <div class="form-group full">
         <label>Titre</label>
-        <input id="manageTitre" value="${task.titre}">
+        <input id="manageTitre" value="${escHtml(task.titre)}">
       </div>
 
       <div class="form-group full">
         <label>Description</label>
-        <textarea id="manageDesc">${task.description}</textarea>
+        <textarea id="manageDesc">${escHtml(task.description)}</textarea>
       </div>
 
       <div class="form-group">
         <label>Date</label>
-        <input id="manageDate" type="date" value="${task.date}">
+        <input id="manageDate" type="date" value="${escHtml(task.date)}">
       </div>
     </div>
 
@@ -2434,17 +2476,19 @@ async function renderUsers(forceLocal=false) {
       <div class="card-header"><div class="card-title">Utilisateurs</div><button class="btn-action primary" onclick="openAddUserModal()">+ Ajouter</button></div>
       <div class="table-wrap"><table><thead><tr><th>Nom</th><th>Email</th><th>Role</th><th>Entreprise</th><th>Actions</th></tr></thead><tbody>
         ${users.map(u=>`<tr>
-          ${tableCell('Nom', `${u.nom}${u._optimistic ? ' <span class="badge badge-saving">Sync...</span>' : ''}`)}
-          ${tableCell('Email', `<span style="color:var(--muted)">${u.email}</span>`)}
+          ${tableCell('Nom', `${escHtml(u.nom)}${u._optimistic ? ' <span class="badge badge-saving">Sync...</span>' : ''}`)}
+          ${tableCell('Email', `<span style="color:var(--muted)">${escHtml(u.email)}</span>`)}
           ${tableCell('Role', `<span class="badge" style="background:rgba(79,142,247,.1);color:var(--${u.role})">${roleLabel(u.role)}</span>`)}
-          ${tableCell('Entreprise', u.entreprise||'-')}
-          ${tableCell('Actions', `<button class="btn-action secondary" style="padding:5px 10px;font-size:.78rem" onclick="openEditUserModal(${JSON.stringify(u).replace(/"/g,'&quot;')})">Modifier</button>${u.email !== currentUser.email ? `<button class="btn-action danger" style="padding:5px 10px;font-size:.78rem;margin-left:4px" onclick="deleteUser('${u.email}','${u.role}')">Supprimer</button>` : `<span style="font-size:.78rem;color:var(--muted);margin-left:4px">Votre compte</span>`}`)}
+          ${tableCell('Entreprise', escHtml(u.entreprise||'-'))}
+          ${tableCell('Actions', `<button class="btn-action secondary" style="padding:5px 10px;font-size:.78rem" onclick="openEditUserModal(${JSON.stringify(u).replace(/"/g,'&quot;').replace(/</g,'\\u003c')})">Modifier</button>${u.email !== currentUser.email ? `<button class="btn-action danger" style="padding:5px 10px;font-size:.78rem;margin-left:4px" onclick="deleteUser('${jsString(u.email)}','${jsString(u.role)}')">Supprimer</button>` : `<span style="font-size:.78rem;color:var(--muted);margin-left:4px">Votre compte</span>`}`)}
         </tr>`).join('')}
       </tbody></table></div>
     </div>`;
 }
 async function saveUser(existingEmail) {
-  const payload = {nom: document.getElementById('uNom').value, email: document.getElementById('uEmail').value, mdp: document.getElementById('uMdp').value, role: document.getElementById('uRole').value, entreprise: currentUser.entreprise, webappUrl: currentUser.webappUrl, cleDossier: currentUser.cleDossier || '', weekend: currentUser.weekend || 'oui', adminNom: currentUser.nom, existingEmail};
+  if (existingEmail && existingEmail !== 'null') existingEmail = dec(existingEmail);
+  const entrepriseSaisie = document.getElementById('uEntreprise')?.value.trim();
+  const payload = {nom: document.getElementById('uNom').value, email: document.getElementById('uEmail').value, mdp: document.getElementById('uMdp').value, role: document.getElementById('uRole').value, entreprise: entrepriseSaisie || currentUser.entreprise, webappUrl: currentUser.webappUrl, cleDossier: currentUser.cleDossier || '', weekend: currentUser.weekend || 'oui', adminNom: currentUser.nom, existingEmail};
   closeModal();
   await runOptimisticMutation({
     snapshotKeys: ['users'],
@@ -2459,11 +2503,13 @@ async function saveUser(existingEmail) {
   });
 }
 async function deleteUser(email, role) {
+  email = dec(email);
+  role = dec(role);
   if (!confirm(`Supprimer ${email} ?`)) return;
   await runOptimisticMutation({
     snapshotKeys: ['users'],
     apply: () => { store.users = store.users.filter(u => u.email !== email); },
-    request: () => callClient('deleteUser', {email, role, currentUserEmail: currentUser.email}),
+    request: () => callClient('deleteUser', {email, role, currentUserEmail: currentUser.email, webappUrl: currentUser.webappUrl || ''}),
     successMessage: 'Compte supprime',
     errorMessage: 'Impossible de supprimer ce compte.'
   });
@@ -2475,9 +2521,10 @@ async function renderCategories(forceLocal=false) {
   }
   const cats = store.categories;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Categories d'intervention</h2></div><div class="card"><div class="card-header"><div class="card-title">Categories (${cats.length})</div><button class="btn-action primary" onclick="openAddCatModal()">+ Ajouter</button></div><div class="table-wrap"><table><thead><tr><th>Nom</th><th>Description</th><th>Actions</th></tr></thead><tbody>${cats.map(cat=>`<tr>${tableCell('Nom', `<strong>${cat.nom}</strong>${cat._optimistic ? ' <span class="badge badge-saving">Sync...</span>' : ''}`)}${tableCell('Description', `<span style="color:var(--muted)">${cat.description||'-'}</span>`)}${tableCell('Actions', `<button class="btn-action secondary" style="padding:5px 10px;font-size:.78rem" onclick="openEditCatModal('${cat.nom}','${cat.description||''}')">Modifier</button><button class="btn-action danger" style="padding:5px 10px;font-size:.78rem;margin-left:4px" onclick="deleteCat('${cat.nom}')">Supprimer</button>`)}</tr>`).join('')}</tbody></table></div></div>`;
+  c.innerHTML = `<div class="page-header"><h2>Categories d'intervention</h2></div><div class="card"><div class="card-header"><div class="card-title">Categories (${cats.length})</div><button class="btn-action primary" onclick="openAddCatModal()">+ Ajouter</button></div><div class="table-wrap"><table><thead><tr><th>Nom</th><th>Description</th><th>Actions</th></tr></thead><tbody>${cats.map(cat=>`<tr>${tableCell('Nom', `<strong>${escHtml(cat.nom)}</strong>${cat._optimistic ? ' <span class="badge badge-saving">Sync...</span>' : ''}`)}${tableCell('Description', `<span style="color:var(--muted)">${escHtml(cat.description||'-')}</span>`)}${tableCell('Actions', `<button class="btn-action secondary" style="padding:5px 10px;font-size:.78rem" onclick="openEditCatModal('${jsString(cat.nom)}','${jsString(cat.description||'')}')">Modifier</button><button class="btn-action danger" style="padding:5px 10px;font-size:.78rem;margin-left:4px" onclick="deleteCat('${jsString(cat.nom)}')">Supprimer</button>`)}</tr>`).join('')}</tbody></table></div></div>`;
 }
 async function saveCat(existing) {
+  existing = dec(existing);
   const nom = document.getElementById('catNom').value;
   const description = document.getElementById('catDesc').value;
   closeModal();
@@ -2494,6 +2541,7 @@ async function saveCat(existing) {
   });
 }
 async function deleteCat(nom) {
+  nom = dec(nom);
   if (!confirm(`Supprimer "${nom}" ?`)) return;
   await runOptimisticMutation({
     snapshotKeys: ['categories'],
@@ -2510,9 +2558,10 @@ async function renderSites(forceLocal=false) {
   }
   const sites = store.sites;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Sites / Batiments</h2></div><div class="card"><div class="card-header"><div class="card-title">Sites (${sites.length})</div><button class="btn-action primary" onclick="openAddSiteModal()">+ Ajouter</button></div><div class="table-wrap"><table><thead><tr><th>Nom</th><th>Adresse</th><th>Actions</th></tr></thead><tbody>${sites.map(s=>`<tr>${tableCell('Nom', `<strong>${s.nom}</strong>${s._optimistic ? ' <span class="badge badge-saving">Sync...</span>' : ''}`)}${tableCell('Adresse', `<span style="color:var(--muted)">${s.adresse||'-'}</span>`)}${tableCell('Actions', `<button class="btn-action secondary" style="padding:5px 10px;font-size:.78rem" onclick="openEditSiteModal('${s.nom}','${s.adresse||''}')">Modifier</button><button class="btn-action danger" style="padding:5px 10px;font-size:.78rem;margin-left:4px" onclick="deleteSite('${s.nom}')">Supprimer</button>`)}</tr>`).join('')}</tbody></table></div></div>`;
+  c.innerHTML = `<div class="page-header"><h2>Sites / Batiments</h2></div><div class="card"><div class="card-header"><div class="card-title">Sites (${sites.length})</div><button class="btn-action primary" onclick="openAddSiteModal()">+ Ajouter</button></div><div class="table-wrap"><table><thead><tr><th>Nom</th><th>Adresse</th><th>Actions</th></tr></thead><tbody>${sites.map(s=>`<tr>${tableCell('Nom', `<strong>${escHtml(s.nom)}</strong>${s._optimistic ? ' <span class="badge badge-saving">Sync...</span>' : ''}`)}${tableCell('Adresse', `<span style="color:var(--muted)">${escHtml(s.adresse||'-')}</span>`)}${tableCell('Actions', `<button class="btn-action secondary" style="padding:5px 10px;font-size:.78rem" onclick="openEditSiteModal('${jsString(s.nom)}','${jsString(s.adresse||'')}')">Modifier</button><button class="btn-action danger" style="padding:5px 10px;font-size:.78rem;margin-left:4px" onclick="deleteSite('${jsString(s.nom)}')">Supprimer</button>`)}</tr>`).join('')}</tbody></table></div></div>`;
 }
 async function saveSite(existing) {
+  existing = dec(existing);
   const nom = document.getElementById('siteNom').value;
   const adresse = document.getElementById('siteAdresse').value;
   closeModal();
@@ -2529,6 +2578,7 @@ async function saveSite(existing) {
   });
 }
 async function deleteSite(nom) {
+  nom = dec(nom);
   if (!confirm(`Supprimer "${nom}" ?`)) return;
   await runOptimisticMutation({
     snapshotKeys: ['sites'],
@@ -2545,7 +2595,7 @@ async function renderLogs(forceLocal=false) {
   }
   const logs = store.logs;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Journaux d'activite</h2></div><div class="card"><div class="card-header"><div class="card-title">Logs (${logs.length})</div><div style="display:flex;gap:8px"><button class="btn-action secondary" onclick="exportLogs()">Export CSV</button><button class="btn-action danger" onclick="purgeLogs()">Purger</button></div></div>${logs.length===0?'<div style="color:var(--muted);text-align:center;padding:24px">Aucun log</div>':logs.slice().reverse().map(l=>`<div class="log-entry"><span class="log-time">${normalizeLogDateTime(l.date, l.heure)}</span><span style="color:var(--accent)">[${l.role}]</span><span>${l.nom}</span><span style="color:var(--muted)">-> ${l.action}</span></div>`).join('')}</div>`;
+  c.innerHTML = `<div class="page-header"><h2>Journaux d'activite</h2></div><div class="card"><div class="card-header"><div class="card-title">Logs (${logs.length})</div><div style="display:flex;gap:8px"><button class="btn-action secondary" onclick="exportLogs()">Export CSV</button><button class="btn-action danger" onclick="purgeLogs()">Purger</button></div></div>${logs.length===0?'<div style="color:var(--muted);text-align:center;padding:24px">Aucun log</div>':logs.slice().reverse().map(l=>`<div class="log-entry"><span class="log-time">${normalizeLogDateTime(l.date, l.heure)}</span><span style="color:var(--accent)">[${escHtml(l.role)}]</span><span>${escHtml(l.nom)}</span><span style="color:var(--muted)">-> ${escHtml(l.action)}</span></div>`).join('')}</div>`;
 }
 async function purgeLogs() {
   if (!confirm('Purger tous les logs ?')) return;
@@ -2578,28 +2628,15 @@ async function renderDirectorDashboard(forceLocal=false) {
   const operatorStats = {};
 
 tasks.forEach(task => {
-  if (!task.operateurNom) return;
-
+  if (task.statut !== 'done' || !task.operateurNom) return;
   const name = task.operateurNom;
-
-  if (!operatorStats[name]) {
-    operatorStats[name] = {
-      done: 0,
-      total: 0
-    };
-  }
-
-  if (task.statut === 'accepted' || task.statut === 'done') {
-    operatorStats[name].total++;
-  }
-
-  if (task.statut === 'done') {
-    operatorStats[name].done++;
-  }
+  if (!operatorStats[name]) operatorStats[name] = { done: 0 };
+  operatorStats[name].done++;
 });
+const doneTotal = Object.values(operatorStats).reduce((sum, stats) => sum + stats.done, 0);
 
 const rankedOperators = Object.entries(operatorStats)
-  .sort((a, b) => b[1].done - a[1].done);;
+  .sort((a, b) => b[1].done - a[1].done);
   const recentRefused = tasks.filter(t => t.statut === 'refused').slice(-3).reverse();
   const c = document.getElementById('mainContent');
   c.innerHTML = `
@@ -2625,17 +2662,15 @@ const rankedOperators = Object.entries(operatorStats)
         ${rankedOperators.length ? `
   <div class="perf-list">
     ${rankedOperators.slice(0,5).map(([name, stats]) => {
-      const percent = stats.total
-        ? Math.round((stats.done / stats.total) * 100)
-        : 0;
+      const percent = doneTotal ? Math.round((stats.done / doneTotal) * 100) : 0;
 
       return `
         <div class="perf-row">
-          <div class="perf-label">${name}</div>
+          <div class="perf-label">${escHtml(name)}</div>
           <div class="perf-bar">
             <div class="perf-bar-fill" style="width:${percent}%"></div>
           </div>
-          <div class="perf-value">${stats.done}/${stats.total} • ${percent}%</div>
+          <div class="perf-value">${stats.done}/${doneTotal} • ${percent}%</div>
         </div>
       `;
     }).join('')}
@@ -2646,7 +2681,7 @@ const rankedOperators = Object.entries(operatorStats)
     <div class="stats-row">
       <div class="card">
         <div class="card-header"><div class="card-title">Derniers refus</div></div>
-        ${recentRefused.length ? recentRefused.map(t => `<div class="request-card"><div class="request-title">${t.titre}</div><div class="request-desc">${t.refusRaison || 'Sans motif renseigné.'}</div><div style="margin-top:8px;font-size:.8rem;color:var(--muted)">${t.date} · ${t.site || '-'} · ${t.agentNom || ''}</div></div>`).join('') : `<div style="color:var(--muted)">Aucun refus récent.</div>`}
+        ${recentRefused.length ? recentRefused.map(t => `<div class="request-card"><div class="request-title">${escHtml(t.titre)}</div><div class="request-desc">${escHtml(t.refusRaison || 'Sans motif renseigné.')}</div><div style="margin-top:8px;font-size:.8rem;color:var(--muted)">${escHtml(t.date)} · ${escHtml(t.site || '-')} · ${escHtml(t.agentNom || '')}</div></div>`).join('') : `<div style="color:var(--muted)">Aucun refus récent.</div>`}
       </div>
       <div class="card">
         <div class="card-header"><div class="card-title">Vue rapide</div></div>
@@ -2669,7 +2704,7 @@ async function renderRequests(forceLocal=false) {
   const tasks = store.requestTasks.filter(t=>t.statut==='pending'||t.statut==='waiting');
   allTasks = store.requestTasks;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Demandes en attente</h2><p>${tasks.length} demande(s) a traiter</p></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune demande en attente</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${t.categorie}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${t.site}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${t.date}</span></div><div class="request-title">${t.titre}</div><div class="request-desc">${t.description}</div><div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${t.agentNom}</div>${t.photoUrl?`<div style="margin-top:8px"><a href="${t.photoUrl}" target="_blank" style="color:var(--accent);font-size:.82rem">Voir la photo</a></div>`:''}<div class="request-actions" style="margin-top:14px"><button class="btn-action success" onclick="acceptTask('${t.id}')">Accepter</button><button class="btn-action secondary" onclick="waitTask('${t.id}')">Attente</button><button class="btn-action danger" onclick="openRefuseModal('${t.id}')">Refuser</button></div></div>`).join('')}`;
+  c.innerHTML = `<div class="page-header"><h2>Demandes en attente</h2><p>${tasks.length} demande(s) a traiter</p></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune demande en attente</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${escHtml(t.date)}</span></div><div class="request-title">${escHtml(t.titre)}</div><div class="request-desc">${escHtml(t.description)}</div><div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${escHtml(t.agentNom)}</div>${t.photoUrl?`<div style="margin-top:8px"><a href="${t.photoUrl}" target="_blank" style="color:var(--accent);font-size:.82rem">Voir la photo</a></div>`:''}<div class="request-actions" style="margin-top:14px"><button class="btn-action success" onclick="acceptTask('${t.id}')">Accepter</button><button class="btn-action secondary" onclick="waitTask('${t.id}')">Attente</button><button class="btn-action danger" onclick="openRefuseModal('${t.id}')">Refuser</button></div></div>`).join('')}`;
 }
 async function submitRequest() {
   const titre = document.getElementById('rqTitre').value.trim();
@@ -2679,7 +2714,7 @@ async function submitRequest() {
   const date = document.getElementById('rqDate').value;
   const photoData = document.getElementById('photoDrop').dataset.photoData||'';
   if (!titre||!site||!categorie||!description||!date) { showToast('Veuillez remplir tous les champs obligatoires','error'); return; }
-  const optimisticId = 'tmp_' + Date.now();
+  const optimisticId = 'TASK-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
   const optimisticTask = ensureTaskFlags({id:optimisticId, titre, site, categorie, description, budget:'', date, photoUrl:photoData, agentNom:currentUser.nom, agentEmail:currentUser.email, statut:'pending', _optimistic:true});
   await runOptimisticMutation({
     snapshotKeys: ['myRequests','calendarTasks','requestTasks'],
@@ -2689,7 +2724,7 @@ async function submitRequest() {
       store.requestTasks.unshift(optimisticTask);
       currentPage = 'myrequests';
     },
-    request: () => callClient('createTask', {titre, site, categorie, description, budget:'', date, photoData, agentNom: currentUser.nom, agentEmail: currentUser.email, cleDossier: currentUser.cleDossier || '', webappUrl: currentUser.webappUrl || ''}),
+    request: () => callClient('createTask', {id: optimisticId, titre, site, categorie, description, budget:'', date, photoData, agentNom: currentUser.nom, agentEmail: currentUser.email, cleDossier: currentUser.cleDossier || '', webappUrl: currentUser.webappUrl || ''}),
     successMessage: 'Demande envoyee',
     errorMessage: 'Impossible d envoyer la demande.',
     onSuccess: (res) => {
@@ -2710,7 +2745,7 @@ async function renderMyRequests(forceLocal=false) {
   const tasks = store.myRequests;
   allTasks = tasks;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Mes demandes</h2><p>${tasks.length} demande(s)</p></div><div style="margin-bottom:16px"><button class="btn-action primary" onclick="showPage('newrequest')">+ Nouvelle demande</button></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune demande pour l'instant</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${t.categorie}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${t.site}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${t.date}</span></div><div class="request-title">${t.titre}</div><div class="request-desc">${t.description}</div>${t.refusRaison ? `<div style="margin-top:8px;font-size:.82rem;color:var(--red)">Motif de refus : ${t.refusRaison}</div>` : ''}${t.operateurNom ? `<div style="margin-top:8px;font-size:.82rem;color:var(--green)">Effectue par ${t.operateurNom}</div>` : ''}${(t.statut === 'pending' || t.statut === 'waiting') ? `<div class="request-actions" style="margin-top:14px"><button class="btn-action secondary" onclick="openEditRequestModal('${t.id}')">Modifier</button><button class="btn-action danger" onclick="deleteMyRequest('${t.id}')">Supprimer</button></div>` : ''}</div>`).join('')}`;
+  c.innerHTML = `<div class="page-header"><h2>Mes demandes</h2><p>${tasks.length} demande(s)</p></div><div style="margin-bottom:16px"><button class="btn-action primary" onclick="showPage('newrequest')">+ Nouvelle demande</button></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune demande pour l'instant</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${escHtml(t.date)}</span></div><div class="request-title">${escHtml(t.titre)}</div><div class="request-desc">${escHtml(t.description)}</div>${t.refusRaison ? `<div style="margin-top:8px;font-size:.82rem;color:var(--red)">Motif de refus : ${escHtml(t.refusRaison)}</div>` : ''}${t.operateurNom ? `<div style="margin-top:8px;font-size:.82rem;color:var(--green)">Effectue par ${escHtml(t.operateurNom)}</div>` : ''}${(t.statut === 'pending' || t.statut === 'waiting') ? `<div class="request-actions" style="margin-top:14px"><button class="btn-action secondary" onclick="openEditRequestModal('${t.id}')">Modifier</button><button class="btn-action danger" onclick="deleteMyRequest('${t.id}')">Supprimer</button></div>` : ''}</div>`).join('')}`;
 }
 async function renderMyTasks(forceLocal=false) {
   if (!forceLocal) {
@@ -2723,7 +2758,7 @@ async function renderMyTasks(forceLocal=false) {
   const tasks = store.myTasks.filter(t=>t.statut==='accepted'||t.statut==='done');
   allTasks = tasks;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Mes taches</h2><p>Taches validees par le RST</p></div><div class="stats-row"><div class="stat-card"><div class="stat-val" style="color:var(--accent)">${tasks.filter(t=>t.statut==='accepted').length}</div><div class="stat-label">A effectuer</div></div><div class="stat-card"><div class="stat-val" style="color:var(--green)">${tasks.filter(t=>t.statut==='done').length}</div><div class="stat-label">Effectuees</div></div></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune tache assignee</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${t.categorie}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${t.site}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${t.date}</span></div><div class="request-title">${t.titre}</div><div class="request-desc">${t.description}</div><div style="margin-top:14px">${t.statut==='accepted'?`<button class="btn-action success" onclick="markDoneFromList('${t.id}')">Marquer effectue</button>`:`<div style="font-size:.82rem;color:var(--green)">Realisee par vous</div><button class="btn-action secondary" style="margin-top:8px;padding:6px 12px;font-size:.78rem" onclick="markUndoneFromList('${t.id}')">Annuler</button>`}</div></div>`).join('')}`;
+  c.innerHTML = `<div class="page-header"><h2>Mes taches</h2><p>Taches validees par le RST</p></div><div class="stats-row"><div class="stat-card"><div class="stat-val" style="color:var(--accent)">${tasks.filter(t=>t.statut==='accepted').length}</div><div class="stat-label">A effectuer</div></div><div class="stat-card"><div class="stat-val" style="color:var(--green)">${tasks.filter(t=>t.statut==='done').length}</div><div class="stat-label">Effectuees</div></div></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune tache assignee</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${escHtml(t.date)}</span></div><div class="request-title">${escHtml(t.titre)}</div><div class="request-desc">${escHtml(t.description)}</div><div style="margin-top:14px">${t.statut==='accepted'?`<button class="btn-action success" onclick="markDoneFromList('${t.id}')">Marquer effectue</button>`:`<div style="font-size:.82rem;color:var(--green)">Realisee par vous</div><button class="btn-action secondary" style="margin-top:8px;padding:6px 12px;font-size:.78rem" onclick="markUndoneFromList('${t.id}')">Annuler</button>`}</div></div>`).join('')}`;
 }
 async function markDoneFromList(id) {
   await runOptimisticMutation({
