@@ -278,10 +278,10 @@ tr:hover td{background:var(--surface2)}
   .topbar{padding:0 10px;gap:8px}
   .topbar-left{gap:8px;overflow:hidden}
   .topbar-right{gap:0;position:relative;z-index:2;background:var(--surface);padding-left:6px}
-  .logo-sm{font-size:1rem;letter-spacing:-.5px}
-  .btn-logout{padding:8px 10px}
-  .role-long{display:none}
-  .role-short{display:inline}
+  .logo-sm{font-size:1rem;letter-spacing:-.5px;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .btn-logout{width:42px;height:42px;padding:0;justify-content:center}
+  .logout-label{display:none}
+  .role-badge{letter-spacing:0;padding:3px 7px;font-size:.68rem}
   .topbar-right .user-info,.topbar-right .btn-calendar{display:none}
   .card-header{flex-wrap:wrap;gap:10px}
   .content{padding:16px}
@@ -304,10 +304,6 @@ tr:hover td{background:var(--surface2)}
   .cal-mobile-list{display:none}
   .perf-row{grid-template-columns:1fr;gap:6px}
   .modal{padding:24px 18px}
-}
-@media(max-width:380px){
-  .logout-label{display:none}
-  .btn-logout{width:42px;height:42px;padding:0;justify-content:center}
 }
 @media(max-width:560px){
   .stats-row{grid-template-columns:1fr}
