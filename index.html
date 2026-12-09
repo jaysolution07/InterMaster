@@ -11,6 +11,8 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" id="appleTouchIcon" href="./intermaster-icon.svg">
 <link rel="icon" id="dynamicFavicon" href="">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@300;400;500&display=swap" rel="stylesheet">
 <style>
 :root {
@@ -39,6 +41,7 @@ h1,h2,h3,.syne{font-family:'Syne',sans-serif}
 #loader{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:9999;flex-direction:column;gap:16px}
 .loader-logo{font-family:'Syne',sans-serif;font-size:2.5rem;font-weight:800;letter-spacing:-2px}
 .loader-logo span{color:var(--accent)}
+.loader-status{color:var(--muted);font-size:.92rem;text-align:center;max-width:340px;line-height:1.45}
 .loader-bar{width:200px;height:2px;background:var(--border);border-radius:2px;overflow:hidden}
 .loader-bar::after{content:'';display:block;height:100%;width:40%;background:linear-gradient(90deg,var(--accent),var(--accent2));animation:loadbar 1.2s ease-in-out infinite}
 @keyframes loadbar{0%{transform:translateX(-100%)}100%{transform:translateX(350%)};}
@@ -305,6 +308,7 @@ tr:hover td{background:var(--surface2)}
 <!-- LOADER -->
 <div id="loader">
   <div class="loader-logo">Inter<span>Master</span></div>
+  <div class="loader-status" id="loaderStatus">Ouverture d’InterMaster</div>
   <div class="loader-bar"></div>
 </div>
 
@@ -404,9 +408,13 @@ let deferredInstallPrompt = null;
 let autoSyncTimer = null;
 let syncInFlight = false;
 let autoSyncPausedUntil = 0;
-const AUTO_SYNC_VISIBLE_MS = 5000;
-const AUTO_SYNC_HIDDEN_MS = 20000;
+let workspaceReady = false;
+let workspaceRequest = null;
+let workspaceEpoch = 0;
+const AUTO_SYNC_VISIBLE_MS = 25000;
+const AUTO_SYNC_HIDDEN_MS = 60000;
 const MUTATION_SYNC_PAUSE_MS = 1800;
+const GAS_CALL_TIMEOUT_MS = 30000;
 const LIVE_SYNC_PAGES = new Set(['dashboard', 'calendar', 'requests', 'myrequests', 'mytasks']);
 const SYNC_TASK_FIELDS = ['id', 'titre', 'site', 'categorie', 'description', 'budget', 'date', 'photoUrl', 'agentNom', 'agentEmail', 'statut', 'refusRaison', 'operateurNom', 'operateurEmail'];
 const store = {
@@ -458,6 +466,195 @@ function isWeekendEnabled() {
 }
 function pauseAutoSync(ms = MUTATION_SYNC_PAUSE_MS) {
   autoSyncPausedUntil = Date.now() + ms;
+  workspaceEpoch++;
+}
+function hideLoader() {
+  const loader = document.getElementById('loader');
+  if (loader) loader.style.display = 'none';
+}
+function showPortal(message) {
+  const loader = document.getElementById('loader');
+  const status = document.getElementById('loaderStatus');
+  if (status) status.textContent = message || 'Préparation de l’espace';
+  if (loader) loader.style.display = 'flex';
+}
+function workspaceStorageKey() {
+  const email = String(currentUser?.email || '').toLowerCase();
+  const role = getUserRole();
+  const url = String(currentUser?.webappUrl || '');
+  return 'intermaster_workspace:' + email + ':' + role + ':' + url;
+}
+function slimForStorage(value) {
+  return JSON.parse(JSON.stringify(value, (key, item) => {
+    if (key === 'photoUrl' && String(item || '').startsWith('data:')) return '';
+    return item;
+  }));
+}
+function saveWorkspaceSnapshot() {
+  if (!currentUser) return;
+  try {
+    sessionStorage.setItem(workspaceStorageKey(), JSON.stringify({
+      at: Date.now(),
+      store: slimForStorage(store)
+    }));
+  } catch (error) {
+    console.warn('Copie locale non enregistrée', error);
+  }
+}
+function loadWorkspaceSnapshot() {
+  if (!currentUser) return false;
+  try {
+    const raw = sessionStorage.getItem(workspaceStorageKey());
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.store) return false;
+    Object.keys(store).forEach(key => {
+      if (Array.isArray(parsed.store[key])) store[key] = parsed.store[key];
+    });
+    refreshAllTasks();
+    workspaceReady = true;
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+function mergeByKey(serverList, localList, keyFn) {
+  const local = Array.isArray(localList) ? localList : [];
+  const server = Array.isArray(serverList) ? serverList : [];
+  const localMap = new Map(local.map(item => [keyFn(item), item]));
+  const merged = server.filter(item => !localMap.get(keyFn(item))?._pendingDelete).map(item => {
+    const prev = localMap.get(keyFn(item));
+    return prev?._optimistic ? prev : item;
+  });
+  local.forEach(item => {
+    if (item && item._optimistic && !item._pendingDelete && !merged.some(entry => keyFn(entry) === keyFn(item))) {
+      merged.unshift(item);
+    }
+  });
+  return merged;
+}
+function applyWorkspace(data) {
+  const role = getUserRole();
+  const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  if (role === 'operateur') {
+    const visible = tasks.filter(task => task.statut === 'accepted' || task.statut === 'done');
+    store.myTasks = mergeServerTasksWithLocal(visible, store.myTasks);
+    store.calendarTasks = mergeServerTasksWithLocal(visible, store.calendarTasks);
+  } else if (role === 'agent') {
+    store.calendarTasks = mergeServerTasksWithLocal(tasks, store.calendarTasks);
+    const mine = tasks.filter(task => String(task.agentEmail || '').toLowerCase() === String(currentUser.email || '').toLowerCase());
+    store.myRequests = mergeServerTasksWithLocal(mine, store.myRequests);
+  } else {
+    store.calendarTasks = mergeServerTasksWithLocal(tasks, store.calendarTasks);
+    store.requestTasks = mergeServerTasksWithLocal(tasks, store.requestTasks);
+  }
+  if (Array.isArray(data.users)) store.users = mergeByKey(data.users, store.users, user => String(user.email || '').toLowerCase());
+  if (Array.isArray(data.categories)) store.categories = mergeByKey(data.categories, store.categories, cat => String(cat.nom || '').toLowerCase());
+  if (Array.isArray(data.sites)) store.sites = mergeByKey(data.sites, store.sites, site => String(site.nom || '').toLowerCase());
+  if (Array.isArray(data.logs)) {
+    const pending = (store.logs || []).filter(log => log._optimistic && !log._pendingDelete);
+    store.logs = data.logs.concat(pending);
+  }
+  refreshAllTasks();
+}
+function getWorkspaceSignature() {
+  return [
+    buildTaskSignature(store.calendarTasks),
+    buildTaskSignature(store.requestTasks),
+    buildTaskSignature(store.myRequests),
+    buildTaskSignature(store.myTasks),
+    (store.users || []).map(user => user.email + ':' + user.role).join('|'),
+    (store.categories || []).map(cat => cat.nom).join('|'),
+    (store.sites || []).map(site => site.nom).join('|'),
+    (store.logs || []).length
+  ].join('::');
+}
+async function loadLegacyWorkspace(epoch) {
+  const role = getUserRole();
+  const email = currentUser.email;
+  let data = { tasks: [] };
+  if (role === 'agent') {
+    const [tasksRes, catsRes, sitesRes] = await Promise.all([
+      callClient('getTasks', { role, email }),
+      callClient('getCategories'),
+      callClient('getSites')
+    ]);
+    data = { tasks: tasksRes.tasks || [], categories: catsRes.categories || [], sites: sitesRes.sites || [] };
+  } else if (role === 'superadmin') {
+    const [tasksRes, usersRes, catsRes, sitesRes, logsRes] = await Promise.all([
+      callClient('getTasks', { role, email }),
+      callClient('getUsers'),
+      callClient('getCategories'),
+      callClient('getSites'),
+      callClient('getLogs')
+    ]);
+    data = {
+      tasks: tasksRes.tasks || [],
+      users: usersRes.users || [],
+      categories: catsRes.categories || [],
+      sites: sitesRes.sites || [],
+      logs: logsRes.logs || []
+    };
+  } else {
+    const tasksRes = await callClient('getTasks', { role, email });
+    data = { tasks: tasksRes.tasks || [] };
+  }
+  if (epoch !== workspaceEpoch) return { legacy: true };
+  applyWorkspace(data);
+  workspaceReady = true;
+  saveWorkspaceSnapshot();
+  return { legacy: true };
+}
+function refreshWorkspace() {
+  if (workspaceRequest) return workspaceRequest;
+  const epoch = workspaceEpoch;
+  const request = callClient('getWorkspace', {
+    role: getUserRole(),
+    email: currentUser.email
+  }).catch(error => {
+    const message = String(error && error.message || '').toLowerCase();
+    if (message.includes('inconnue')) return loadLegacyWorkspace(epoch);
+    throw error;
+  }).then(res => {
+    if (epoch !== workspaceEpoch || (res && res.legacy)) return res;
+    applyWorkspace(res || {});
+    workspaceReady = true;
+    saveWorkspaceSnapshot();
+    return res;
+  }).finally(() => {
+    if (workspaceRequest === request) workspaceRequest = null;
+  });
+  workspaceRequest = request;
+  return request;
+}
+async function enterApp() {
+  const company = currentUser?.entreprise ? ' · ' + currentUser.entreprise : '';
+  const hasSnapshot = loadWorkspaceSnapshot();
+  if (hasSnapshot) {
+    const before = getWorkspaceSignature();
+    launchApp();
+    hideLoader();
+    refreshWorkspace().then(() => {
+      const modalOpen = document.getElementById('modalOverlay')?.classList.contains('open');
+      if (getWorkspaceSignature() !== before && currentPage !== 'newrequest' && !modalOpen) {
+        rerenderCurrentPage();
+      }
+    }).catch(error => console.error(error));
+    return;
+  }
+  showPortal('Préparation de l’espace' + company);
+  try {
+    await refreshWorkspace();
+    launchApp();
+  } catch (error) {
+    console.error(error);
+    document.getElementById('app').classList.remove('active');
+    document.getElementById('loginPage').classList.add('active');
+    const errEl = document.getElementById('loginError');
+    if (errEl) errEl.textContent = 'Impossible de charger les données. Réessayez.';
+  } finally {
+    hideLoader();
+  }
 }
 function isHiddenWeekendDate(dateStr) {
   if (isWeekendEnabled() || !dateStr) return false;
@@ -479,24 +676,25 @@ function getUserRole() {
 }
 window.addEventListener('load', () => {
   registerPwaHelpers();
-  setTimeout(() => {
-    document.getElementById('loader').style.display = 'none';
-    const saved = sessionStorage.getItem('intermaster_user');
-    if (saved) {
-      currentUser = JSON.parse(saved);
-
-// compat ancienne session
-if (!currentUser.role && currentUser["rôle"]) {
-  currentUser.role = currentUser["rôle"];
-}
-      if (!currentUser.weekend) currentUser.weekend = 'oui';
-      if (!currentUser.cleDossier) currentUser.cleDossier = '';
-      clientGAS = currentUser.webappUrl;
-      launchApp();
-    } else {
-      document.getElementById('loginPage').classList.add('active');
-    }
-  }, 1200);
+  const saved = sessionStorage.getItem('intermaster_user');
+  if (!saved) {
+    hideLoader();
+    document.getElementById('loginPage').classList.add('active');
+    return;
+  }
+  try {
+    currentUser = JSON.parse(saved);
+  } catch (error) {
+    sessionStorage.removeItem('intermaster_user');
+    hideLoader();
+    document.getElementById('loginPage').classList.add('active');
+    return;
+  }
+  if (!currentUser.role && currentUser["rôle"]) currentUser.role = currentUser["rôle"];
+  if (!currentUser.weekend) currentUser.weekend = 'oui';
+  if (!currentUser.cleDossier) currentUser.cleDossier = '';
+  clientGAS = currentUser.webappUrl;
+  enterApp();
 });
 
 // ═══════════════════════════════════════════════════════
@@ -884,7 +1082,7 @@ async function handleLogin() {
     currentUser = chosen;
     clientGAS = chosen.webappUrl;
     sessionStorage.setItem('intermaster_user', JSON.stringify(currentUser));
-    launchApp();
+    await enterApp();
     loginPending = false;
     return;
   }
@@ -898,7 +1096,7 @@ async function handleLogin() {
         currentUser = loginMatches[0];
         clientGAS = currentUser.webappUrl;
         sessionStorage.setItem('intermaster_user', JSON.stringify(currentUser));
-        launchApp();
+        await enterApp();
       } else {
         // Plusieurs profils → montrer select
         profileSel.innerHTML = loginMatches.map((u,i) => {
@@ -922,6 +1120,7 @@ async function handleLogin() {
 
 function logout() {
   stopAutoSync();
+  try { sessionStorage.removeItem(workspaceStorageKey()); } catch (error) {}
   sessionStorage.removeItem('intermaster_user');
   location.reload();
 }
@@ -1018,8 +1217,6 @@ function showPage(page) {
   closeMobileMenu();
   setActiveNav(page);
   const c = document.getElementById('mainContent');
-  c.innerHTML = skeletonPage(page === 'calendar' ? 2 : 3);
-  const role = getUserRole();
   const pages = {
     dashboard: renderDirectorDashboard,
     calendar: renderCalendar,
@@ -1032,7 +1229,19 @@ function showPage(page) {
     myrequests: renderMyRequests,
     mytasks: renderMyTasks,
   };
-  if (pages[page]) pages[page]();
+  const paint = () => {
+    if (currentPage !== page || !pages[page]) return;
+    pages[page](true);
+  };
+  if (workspaceReady) {
+    paint();
+    return;
+  }
+  c.innerHTML = skeletonPage(page === 'calendar' ? 2 : 3);
+  refreshWorkspace().then(paint).catch(() => {
+    if (currentPage !== page) return;
+    c.innerHTML = '<div class="card" style="text-align:center;color:var(--muted);padding:40px">Données indisponibles. Réessayez dans un instant.</div>';
+  });
 }
 
 function stopAutoSync() {
@@ -1052,17 +1261,16 @@ function scheduleAutoSync(delay = document.hidden ? AUTO_SYNC_HIDDEN_MS : AUTO_S
 async function syncCurrentPage({ silent = true, force = false } = {}) {
   if (!currentUser || syncInFlight) return;
   if (!force && Date.now() < autoSyncPausedUntil) return;
-  if (!force && !LIVE_SYNC_PAGES.has(currentPage)) return;
   if (document.getElementById('loginPage')?.classList.contains('active')) return;
   if (document.getElementById('modalOverlay')?.classList.contains('open')) return;
-  if (!LIVE_SYNC_PAGES.has(currentPage)) return;
   syncInFlight = true;
+  const page = currentPage;
+  const before = getWorkspaceSignature();
   try {
-    const before = getCurrentPageSignature(currentPage);
-    await refreshPageStore(currentPage);
-    refreshAllTasks();
-    const after = getCurrentPageSignature(currentPage);
-    if (before !== after) {
+    await refreshWorkspace();
+    const after = getWorkspaceSignature();
+    const modalOpen = document.getElementById('modalOverlay')?.classList.contains('open');
+    if (before !== after && currentPage === page && page !== 'newrequest' && !modalOpen) {
       rerenderCurrentPage();
       if (!silent) showToast('Mise a jour en direct', 'info');
     }
@@ -1106,11 +1314,18 @@ function handleOnlineSync() {
 function callGAS(url, action, params = {}) {
   return new Promise((resolve, reject) => {
     const callbackName = 'cb_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      delete window[callbackName];
+      if (script) script.remove();
+      fn(value);
+    };
 
     window[callbackName] = function (data) {
-      resolve(data);
-      delete window[callbackName];
-      script.remove();
+      finish(resolve, data);
     };
 
     const query = new URLSearchParams({
@@ -1121,12 +1336,9 @@ function callGAS(url, action, params = {}) {
 
     const script = document.createElement('script');
     script.src = `${url}?${query.toString()}`;
+    const timer = setTimeout(() => finish(reject, new Error('Délai dépassé : ' + action)), GAS_CALL_TIMEOUT_MS);
 
-    script.onerror = () => {
-      reject(new Error('Erreur appel GAS : ' + action));
-      delete window[callbackName];
-      script.remove();
-    };
+    script.onerror = () => finish(reject, new Error('Erreur appel GAS : ' + action));
 
     document.body.appendChild(script);
   });
@@ -1164,6 +1376,16 @@ function callClientJSONP(action, params = {}) {
   // ✅ JSONP pour le reste
   return new Promise((resolve, reject) => {
     const callbackName = 'cb_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+    let settled = false;
+    const script = document.createElement('script');
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      delete window[callbackName];
+      script.remove();
+      fn(value);
+    };
 
     const query = new URLSearchParams({
       action,
@@ -1171,20 +1393,9 @@ function callClientJSONP(action, params = {}) {
       ...params
     });
 
-    const script = document.createElement('script');
-
-    window[callbackName] = (data) => {
-      resolve(data);
-      delete window[callbackName];
-      script.remove();
-    };
-
-    script.onerror = () => {
-      reject(new Error('Erreur appel GAS : ' + action));
-      delete window[callbackName];
-      script.remove();
-    };
-
+    window[callbackName] = (data) => finish(resolve, data);
+    const timer = setTimeout(() => finish(reject, new Error('Délai dépassé : ' + action)), GAS_CALL_TIMEOUT_MS);
+    script.onerror = () => finish(reject, new Error('Erreur appel GAS : ' + action));
     script.src = `${clientGAS}?${query.toString()}`;
     document.body.appendChild(script);
   });
@@ -1841,9 +2052,11 @@ async function renderRequests() {
 //  AGENT — NOUVELLE DEMANDE
 // ═══════════════════════════════════════════════════════
 async function renderNewRequest() {
-  const [catsRes, sitesRes] = await Promise.all([callClient('getCategories'), callClient('getSites')]);
-  const cats = catsRes.categories||[];
-  const sites = sitesRes.sites||[];
+  if (!workspaceReady) {
+    try { await refreshWorkspace(); } catch (error) { console.error(error); }
+  }
+  const cats = store.categories || [];
+  const sites = store.sites || [];
   const c = document.getElementById('mainContent');
   c.innerHTML = `
     <div class="page-header"><h2>Nouvelle demande d'intervention</h2></div>
