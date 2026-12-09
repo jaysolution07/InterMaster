@@ -1,8 +1,10 @@
-const CACHE_NAME = 'intermaster-v5';
-const APP_PAGE = './InterMaster.html';
+const CACHE_NAME = 'intermaster-v6';
+const APP_PAGE = './index.html';
+const LEGACY_PAGES = ['./InterMaster.html', './1InterMaster.html'];
 
 const APP_SHELL = [
   APP_PAGE,
+  ...LEGACY_PAGES,
   './manifest.webmanifest',
   './intermaster-icon.svg'
 ];
@@ -17,20 +19,32 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys()
-      .then(keys => Promise.all(
-        keys
-          .filter(key => key !== CACHE_NAME)
-          .map(key => caches.delete(key))
-      ))
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    const hadOldCache = keys.some(key => key !== CACHE_NAME);
+    await Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key)));
+    await self.clients.claim();
+    if (!hadOldCache) return;
+
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    await Promise.all(windows.map(client => {
+      const target = new URL(APP_PAGE, self.location).href;
+      if (typeof client.navigate === 'function') return client.navigate(target);
+      return Promise.resolve();
+    }));
+  })());
 });
+
+function isAppDocument(url) {
+  const path = url.pathname.toLowerCase();
+  return path.endsWith('/')
+    || path.endsWith('/index.html')
+    || path.endsWith('/intermaster.html')
+    || path.endsWith('/1intermaster.html');
+}
 
 function canCache(request, response) {
   const url = new URL(request.url);
-
   return request.method === 'GET'
     && url.origin === self.location.origin
     && response
@@ -48,33 +62,46 @@ function offlineResponse() {
   );
 }
 
-function cachedAppPage() {
-  return caches.match(APP_PAGE).then(response => response || offlineResponse());
+async function cachedAppPage() {
+  const cache = await caches.open(CACHE_NAME);
+  return (await cache.match(APP_PAGE))
+    || (await cache.match('./InterMaster.html'))
+    || (await cache.match('./1InterMaster.html'))
+    || offlineResponse();
+}
+
+async function networkAppShell() {
+  const candidates = [new URL(APP_PAGE, self.location).href]
+    .concat(LEGACY_PAGES.map(page => new URL(page, self.location).href));
+
+  for (const url of candidates) {
+    try {
+      const response = await fetch(url, { cache: 'no-store' });
+      if (response && response.ok) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(APP_PAGE, response.clone());
+        return response;
+      }
+    } catch (error) {}
+  }
+
+  return cachedAppPage();
 }
 
 self.addEventListener('fetch', event => {
   const { request } = event;
+  if (request.method !== 'GET') return;
 
-  if (request.method !== 'GET') {
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  if (request.mode === 'navigate' || isAppDocument(url)) {
+    event.respondWith(networkAppShell());
     return;
   }
 
-  if (request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request)
-        .then(response => {
-          if (canCache(request, response)) {
-            const copy = response.clone();
-            event.waitUntil(
-              caches.open(CACHE_NAME)
-                .then(cache => cache.put(APP_PAGE, copy))
-                .catch(() => {})
-            );
-          }
-          return response;
-        })
-        .catch(() => cachedAppPage())
-    );
+  if (url.pathname.endsWith('/sw.js') || url.pathname.endsWith('.webmanifest')) {
+    event.respondWith(fetch(request, { cache: 'no-store' }));
     return;
   }
 
@@ -84,16 +111,13 @@ self.addEventListener('fetch', event => {
         .then(response => {
           if (canCache(request, response)) {
             const copy = response.clone();
-            event.waitUntil(
-              caches.open(CACHE_NAME)
-                .then(cache => cache.put(request, copy))
-                .catch(() => {})
-            );
+            caches.open(CACHE_NAME)
+              .then(cache => cache.put(request, copy))
+              .catch(() => {});
           }
           return response;
         })
         .catch(() => cached || new Response('', { status: 504 }));
-
       return cached || fetchPromise;
     })
   );
