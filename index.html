@@ -523,6 +523,7 @@ function loadWorkspaceSnapshot() {
     if (!raw) return false;
     const parsed = JSON.parse(raw);
     if (!parsed || !parsed.store) return false;
+    if (Array.isArray(parsed.store.users)) parsed.store.users = withoutSecrets(parsed.store.users);
     Object.keys(store).forEach(key => {
       if (Array.isArray(parsed.store[key])) store[key] = parsed.store[key];
     });
@@ -563,7 +564,7 @@ function applyWorkspace(data) {
     store.calendarTasks = mergeServerTasksWithLocal(tasks, store.calendarTasks);
     store.requestTasks = mergeServerTasksWithLocal(tasks, store.requestTasks);
   }
-  if (Array.isArray(data.users)) store.users = mergeByKey(data.users, store.users, user => String(user.email || '').toLowerCase());
+  if (Array.isArray(data.users)) store.users = mergeByKey(withoutSecrets(data.users), store.users, user => String(user.email || '').toLowerCase());
   if (Array.isArray(data.categories)) store.categories = mergeByKey(data.categories, store.categories, cat => String(cat.nom || '').toLowerCase());
   if (Array.isArray(data.sites)) store.sites = mergeByKey(data.sites, store.sites, site => String(site.nom || '').toLowerCase());
   if (Array.isArray(data.logs)) {
@@ -705,6 +706,12 @@ window.addEventListener('load', () => {
     document.getElementById('loginPage').classList.add('active');
     return;
   }
+  if (!currentUser.token) {
+    sessionStorage.removeItem('intermaster_user');
+    hideLoader();
+    document.getElementById('loginPage').classList.add('active');
+    return;
+  }
   if (!currentUser.role && currentUser["rôle"]) currentUser.role = currentUser["rôle"];
   if (!currentUser.weekend) currentUser.weekend = 'oui';
   if (!currentUser.cleDossier) currentUser.cleDossier = '';
@@ -716,6 +723,15 @@ window.addEventListener('load', () => {
 //  LOGIN FLOW
 // ═══════════════════════════════════════════════════════
 let loginMatches = [];
+let loginTicket = '';
+function withoutSecrets(users) {
+  return (users || []).map(user => {
+    const copy = Object.assign({}, user);
+    delete copy.mdp;
+    delete copy.password;
+    return copy;
+  });
+}
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -1094,13 +1110,30 @@ async function handleLogin() {
   loginBtn.classList.add('is-loading');
 
   // Si profil déjà affiché → connexion directe
-  if (document.getElementById('profileField').style.display !== 'none' && loginMatches.length) {
-    const chosen = loginMatches[parseInt(profileSel.value)];
-    currentUser = chosen;
-    clientGAS = chosen.webappUrl;
-    sessionStorage.setItem('intermaster_user', JSON.stringify(currentUser));
-    await enterApp();
-    loginPending = false;
+  if (document.getElementById('profileField').style.display !== 'none' && loginMatches.length && loginTicket) {
+    try {
+      const chosen = loginMatches[parseInt(profileSel.value)];
+      const opened = await callGAS(GAS_MASTER_URL, 'openSession', {
+        loginTicket,
+        role: chosen.role,
+        webappUrl: chosen.webappUrl
+      });
+      if (!opened.success || !opened.token) {
+        errEl.textContent = opened.message || 'Connexion incomplète.';
+        return;
+      }
+      currentUser = Object.assign({}, chosen, {token: opened.token, expires: opened.expires});
+      clientGAS = currentUser.webappUrl;
+      sessionStorage.setItem('intermaster_user', JSON.stringify(currentUser));
+      await enterApp();
+    } catch (error) {
+      errEl.textContent = 'Erreur de connexion au serveur.';
+      console.error(error);
+    } finally {
+      loginPending = false;
+      loginCard.classList.remove('is-submitting');
+      loginBtn.classList.remove('is-loading');
+    }
     return;
   }
 
@@ -1108,19 +1141,21 @@ async function handleLogin() {
   try {
     const res = await callGAS(GAS_MASTER_URL, 'authenticate', {email, password: pwd});
     if (res.success) {
-      loginMatches = res.users;
-      if (loginMatches.length === 1) {
-        currentUser = loginMatches[0];
+      loginMatches = res.users || [];
+      if (loginMatches.length === 1 && res.token) {
+        currentUser = Object.assign({}, loginMatches[0], {token: res.token, expires: res.expires});
         clientGAS = currentUser.webappUrl;
         sessionStorage.setItem('intermaster_user', JSON.stringify(currentUser));
         await enterApp();
-      } else {
-        // Plusieurs profils → montrer select
+      } else if (res.loginTicket) {
+        loginTicket = res.loginTicket;
         profileSel.innerHTML = loginMatches.map((u,i) => {
   const rawRole = (u.role || u["rôle"] || u["rÃ´le"] || "").toString().trim().toLowerCase();
-  return `<option value="${i}">${roleLabel(rawRole)} — ${u.entreprise}</option>`;
+  return `<option value="${i}">${roleLabel(rawRole)} — ${escHtml(u.entreprise)}</option>`;
 }).join('');
         document.getElementById('profileField').style.display = 'block';
+      } else {
+        errEl.textContent = 'Connexion incomplète.';
       }
     } else {
       errEl.textContent = res.message || 'Identifiants incorrects.';
@@ -1329,36 +1364,11 @@ function handleOnlineSync() {
 //  GAS CALL HELPER
 // ═══════════════════════════════════════════════════════
 function callGAS(url, action, params = {}) {
-  return new Promise((resolve, reject) => {
-    const callbackName = 'cb_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      delete window[callbackName];
-      if (script) script.remove();
-      fn(value);
-    };
-
-    window[callbackName] = function (data) {
-      finish(resolve, data);
-    };
-
-    const query = new URLSearchParams({
-      action,
-      ...params,
-      callback: callbackName
-    });
-
-    const script = document.createElement('script');
-    script.src = `${url}?${query.toString()}`;
-    const timer = setTimeout(() => finish(reject, new Error('Délai dépassé : ' + action)), GAS_CALL_TIMEOUT_MS);
-
-    script.onerror = () => finish(reject, new Error('Erreur appel GAS : ' + action));
-
-    document.body.appendChild(script);
-  });
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action, ...params })
+  }).then(res => res.json());
 }
 async function compressImage(file, maxWidth = 1200, quality = 0.7) {
   return new Promise((resolve, reject) => {
@@ -1407,6 +1417,7 @@ function callClientJSONP(action, params = {}) {
     const query = new URLSearchParams({
       action,
       callback: callbackName,
+      token: (currentUser && currentUser.token) || '',
       ...params
     });
 
@@ -1476,12 +1487,17 @@ async function callClientPostOpaque(action, params = {}) {
 }
 
 async function callClient(action, params = {}) {
-  const hasPhotoPayload = action === 'createTask' && params.photoData;
+  const payload = Object.assign({}, params, { token: (currentUser && currentUser.token) || '' });
+  const hasPhotoPayload = action === 'createTask' && payload.photoData;
   const res = hasPhotoPayload
-    ? await callClientPostReadable(action, params)
-    : await callClientJSONP(action, params);
+    ? await callClientPostReadable(action, payload)
+    : await callClientJSONP(action, payload);
 
   if (res && res.success === false) {
+    if (res.message === 'Session expirée') {
+      sessionStorage.removeItem('intermaster_user');
+      location.reload();
+    }
     throw new Error(res.message || 'Erreur backend');
   }
 
@@ -1664,25 +1680,25 @@ function isDrivePhotoUrl(url = '') {
 
 function photoHtml(url) {
   if (!url) return '';
-  const isDrive = isDrivePhotoUrl(url);
-  const src = isDrive ? '' : `src="${url}"`;
-
+  const safeUrl = escHtml(url);
   return `
     <div style="margin-top:16px">
       <img
-        ${src}
-        data-photo-url="${url}"
-        data-photo-loaded="${isDrive ? '0' : '1'}"
-        style="max-width:100%;max-height:220px;border-radius:10px;display:${isDrive ? 'none' : 'block'};margin-bottom:10px"
-        onerror="this.style.display='none';this.nextElementSibling.style.display='block'"
+        data-photo-url="${safeUrl}"
+        data-photo-loaded="0"
+        style="max-width:100%;max-height:220px;border-radius:10px;display:none;margin-bottom:10px"
+        alt=""
       >
-      <div style="display:${isDrive ? 'block' : 'none'};color:var(--muted);font-size:.84rem;margin-bottom:10px">Chargement de la photo...</div>
-      <a href="${url}" target="_blank"
-         style="color:var(--accent);text-decoration:underline;font-size:.85rem">
-         Voir la photo
-      </a>
+      <div style="color:var(--muted);font-size:.84rem">Chargement de la photo...</div>
     </div>
   `;
+}
+
+function showPhoto(id) {
+  const task = (allTasks || []).find(item => item.id === id);
+  if (!task || !task.photoUrl) return;
+  openModal(`<div class="modal-title">Photo</div>${photoHtml(task.photoUrl)}`);
+  loadProtectedPhotos();
 }
 
 async function loadProtectedPhotos() {
@@ -1701,7 +1717,7 @@ async function loadProtectedPhotos() {
       img.style.display = 'block';
       if (status) status.style.display = 'none';
     } catch (error) {
-      if (status) status.textContent = 'Photo inaccessible. Ouvrez le lien ou verifiez le partage Drive.';
+      if (status) status.textContent = 'Photo inaccessible.';
     }
   }
 }
@@ -2094,7 +2110,7 @@ async function renderRequests() {
           <div class="request-title">${escHtml(t.titre)}</div>
           <div class="request-desc">${escHtml(t.description)}</div>
         <div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${escHtml(t.agentNom)}</div>
-          ${t.photoUrl?`<div style="margin-top:8px"><a href="${t.photoUrl}" target="_blank" style="color:var(--accent);font-size:.82rem">📷 Voir la photo</a></div>`:''}
+          ${t.photoUrl?`<div style="margin-top:8px"><button type="button" class="btn-action secondary" onclick="showPhoto('${t.id}')">Voir la photo</button></div>`:''}
           <div class="request-actions" style="margin-top:14px">
             <button class="btn-action success" onclick="acceptTask('${t.id}')">✓ Accepter</button>
             <button class="btn-action secondary" onclick="waitTask('${t.id}')">⏸ Attente</button>
@@ -2478,7 +2494,7 @@ async function purgeCalendar() {
 async function renderUsers(forceLocal=false) {
   if (!forceLocal) {
     const res = await callClient('getUsers');
-    store.users = res.users || [];
+    store.users = withoutSecrets(res.users || []);
   }
   const users = store.users;
   const c = document.getElementById('mainContent');
@@ -2719,7 +2735,7 @@ async function renderRequests(forceLocal=false) {
   const tasks = store.requestTasks.filter(t=>t.statut==='pending'||t.statut==='waiting');
   allTasks = store.requestTasks;
   const c = document.getElementById('mainContent');
-  c.innerHTML = `<div class="page-header"><h2>Demandes en attente</h2><p>${tasks.length} demande(s) a traiter</p></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune demande en attente</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${escHtml(t.date)}</span></div><div class="request-title">${escHtml(t.titre)}</div><div class="request-desc">${escHtml(t.description)}</div><div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${escHtml(t.agentNom)}</div>${t.photoUrl?`<div style="margin-top:8px"><a href="${t.photoUrl}" target="_blank" style="color:var(--accent);font-size:.82rem">Voir la photo</a></div>`:''}<div class="request-actions" style="margin-top:14px"><button class="btn-action success" onclick="acceptTask('${t.id}')">Accepter</button><button class="btn-action secondary" onclick="waitTask('${t.id}')">Attente</button><button class="btn-action danger" onclick="openRefuseModal('${t.id}')">Refuser</button></div></div>`).join('')}`;
+  c.innerHTML = `<div class="page-header"><h2>Demandes en attente</h2><p>${tasks.length} demande(s) a traiter</p></div>${tasks.length===0?`<div class="card" style="text-align:center;color:var(--muted);padding:40px">Aucune demande en attente</div>`:tasks.map(t=>`<div class="${requestCardClass(t)}"><div class="request-meta">${statusBadge(t)}<span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.categorie)}</span><span class="badge" style="background:var(--surface);color:var(--muted)">${escHtml(t.site)}</span><span style="font-size:.78rem;color:var(--muted);margin-left:auto">${escHtml(t.date)}</span></div><div class="request-title">${escHtml(t.titre)}</div><div class="request-desc">${escHtml(t.description)}</div><div style="margin-top:8px;font-size:.8rem;color:var(--muted)">Par : ${escHtml(t.agentNom)}</div>${t.photoUrl?`<div style="margin-top:8px"><button type="button" class="btn-action secondary" onclick="showPhoto('${t.id}')">Voir la photo</button></div>`:''}<div class="request-actions" style="margin-top:14px"><button class="btn-action success" onclick="acceptTask('${t.id}')">Accepter</button><button class="btn-action secondary" onclick="waitTask('${t.id}')">Attente</button><button class="btn-action danger" onclick="openRefuseModal('${t.id}')">Refuser</button></div></div>`).join('')}`;
 }
 async function submitRequest() {
   const titre = document.getElementById('rqTitre').value.trim();
