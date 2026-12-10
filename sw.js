@@ -1,12 +1,18 @@
-const CACHE_NAME = 'intermaster-v6';
+const CACHE_NAME = 'intermaster-v7';
 const APP_PAGE = './index.html';
 const LEGACY_PAGES = ['./InterMaster.html', './1InterMaster.html'];
+const APP_ICONS = [
+  './intermaster-favicon-512.png',
+  './intermaster-favicon-192.png',
+  './intermaster-favicon-180.png',
+  './intermaster-favicon-32.png'
+];
 
 const APP_SHELL = [
   APP_PAGE,
   ...LEGACY_PAGES,
   './manifest.webmanifest',
-  './intermaster-icon.svg'
+  ...APP_ICONS
 ];
 
 self.addEventListener('install', event => {
@@ -34,6 +40,30 @@ self.addEventListener('activate', event => {
     }));
   })());
 });
+
+function isAppIcon(url) {
+  const path = url.pathname.toLowerCase();
+  return APP_ICONS.some(icon => path.endsWith(icon.slice(1).toLowerCase()))
+    || path.endsWith('/intermaster-icon.svg')
+    || path.endsWith('/favicon.ico');
+}
+
+async function networkFirstIcon(request) {
+  const url = new URL(request.url);
+  const legacySvg = url.pathname.toLowerCase().endsWith('/intermaster-icon.svg');
+  const targetUrl = legacySvg ? new URL('./intermaster-favicon-512.png', self.location).href : request.url;
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    const response = await fetch(targetUrl, { cache: 'no-store' });
+    if (response && response.ok) {
+      await cache.put(targetUrl, response.clone());
+      return response;
+    }
+  } catch (error) {}
+  return (await cache.match(targetUrl))
+    || (await cache.match('./intermaster-favicon-512.png'))
+    || fetch(targetUrl);
+}
 
 function isAppDocument(url) {
   const path = url.pathname.toLowerCase();
@@ -100,8 +130,12 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  if (url.pathname.endsWith('/sw.js') || url.pathname.endsWith('.webmanifest')) {
-    event.respondWith(fetch(request, { cache: 'no-store' }));
+  if (url.pathname.endsWith('/sw.js') || url.pathname.endsWith('.webmanifest') || isAppIcon(url)) {
+    event.respondWith(
+      url.pathname.endsWith('/sw.js') || url.pathname.endsWith('.webmanifest')
+        ? fetch(request, { cache: 'no-store' })
+        : networkFirstIcon(request)
+    );
     return;
   }
 
