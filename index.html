@@ -9,8 +9,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="InterMaster">
 <link rel="manifest" href="./manifest.webmanifest">
-<link rel="apple-touch-icon" id="appleTouchIcon" href="./intermaster-icon.svg">
-<link rel="icon" id="dynamicFavicon" href="">
+<link rel="icon" id="dynamicFavicon" type="image/png" sizes="32x32" href="./intermaster-favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./intermaster-favicon-192.png">
+<link rel="apple-touch-icon" id="appleTouchIcon" sizes="180x180" href="./intermaster-favicon-180.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@300;400;500&display=swap" rel="stylesheet">
@@ -1017,18 +1018,11 @@ function getRoleAccent(role='') {
   };
   return colors[role] || '#4f8ef7';
 }
-function buildInterMasterIcon(color='#4f8ef7', label='IM') {
-  const safeLabel = (label || 'IM').slice(0,2).toUpperCase();
-  return `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="1"><stop stop-color="${color}"/><stop offset="1" stop-color="#0d0f14"/></linearGradient></defs><rect width="64" height="64" rx="18" fill="#11141c"/><rect x="5" y="5" width="54" height="54" rx="15" fill="url(#g)" opacity=".22"/><path d="M18 20h8v24h-8zM30 20h6l10 13V20h8v24h-6L38 31v13h-8z" fill="${color}"/><text x="46" y="53" font-family="Arial, sans-serif" font-size="9" font-weight="700" text-anchor="middle" fill="#f3f4f6">${safeLabel}</text></svg>`)}`;
-}
 function applyContextBranding() {
-  const role = getUserRole();
-  const roleCode = roleShortCode(role);
-  const icon = buildInterMasterIcon(getRoleAccent(role), roleCode);
   const favicon = document.getElementById('dynamicFavicon');
   const appleIcon = document.getElementById('appleTouchIcon');
-  if (favicon) favicon.href = icon;
-  if (appleIcon) appleIcon.href = icon;
+  if (favicon) favicon.href = './intermaster-favicon-32.png';
+  if (appleIcon) appleIcon.href = './intermaster-favicon-180.png';
 }
 function isIosDevice() {
   return /iphone|ipad|ipod/i.test(navigator.userAgent);
